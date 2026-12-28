@@ -4,14 +4,17 @@ Orbit Sync: two actions for Bookshelf's start menu, a gesture or a profile.
   "BookOrbit: sync now"
   "BookOrbit: sync + download new books"
 
-Each one turns Wi-Fi on if needed, drops OrbitShelf's saved lists so its shelves
-come fresh from the server, runs BookOrbit's "sync all books" and redraws the
-shelf. The second one first downloads the books this device doesn't have.
+Each one turns Wi-Fi on if needed, fetches the list behind every BookOrbit shelf
+again, runs BookOrbit's "sync all books" and redraws the shelf.
+The second one first downloads the books this device doesn't have.
 
 Downloading is done by the official BookOrbit plugin's own bulk download, with
 the folder, format and "files already there" choices set in it. This file only
 asks the server which books are missing, starts that download and waits for it.
 It changes no files of BookOrbit, OrbitShelf or Bookshelf.
+
+It also makes OrbitShelf keep its saved lists for KEEP_LISTS instead of 6 hours:
+a list dropped while Wi-Fi is off leaves its shelf blank until Wi-Fi is back.
 ]]
 local ConfirmBox = require("ui/widget/confirmbox")
 local Dispatcher = require("dispatcher")
@@ -25,6 +28,7 @@ local logger = require("logger")
 local ASK_ABOVE = 25      -- ask before downloading more books than this
 local SYNC_TIMEOUT = 600  -- seconds before a sync that never reports back is given up on
 local ONLINE_TRIES = 20   -- seconds to wait for the network after Wi-Fi comes on
+local KEEP_LISTS = 90 * 86400 -- seconds OrbitShelf keeps a saved list for use offline
 local PAGE_SIZE = 100
 local MAX_PAGES = 200
 
@@ -54,8 +58,47 @@ function OrbitSync:onDispatcherRegisterActions()
     })
 end
 
+-- OrbitShelf drops lists older than its offline_ttl whenever it saves another one.
+local function keepLists()
+    local O = package.loaded["orbitshelf_core"]
+    local cfg = type(O) == "table" and O.cfg
+    if type(cfg) == "table" and (tonumber(cfg.offline_ttl) or 0) < KEEP_LISTS then
+        cfg.offline_ttl = KEEP_LISTS
+    end
+end
+
 function OrbitSync:init()
     self:onDispatcherRegisterActions()
+    keepLists()
+    UIManager:nextTick(keepLists) -- in case OrbitShelf starts after this
+end
+
+-- Fetches the list behind every BookOrbit shelf, one after the other. The saved
+-- lists are not cleared first: OrbitShelf replaces one only when its fetch works,
+-- so a shelf that isn't on screen, or a lost connection, never ends up blank.
+local function refreshShelves(O)
+    local spec = O.spec
+    local ok, tabs = pcall(function() return require("lib/bookshelf_tab_model").load() end)
+    if not ok or type(tabs) ~= "table" or type(spec) ~= "table" or type(spec.refresh) ~= "function" then
+        logger.warn("OrbitSync: the shelves could not be listed:", tabs)
+        return
+    end
+    local seen = {}
+    for _, tab in ipairs(tabs) do
+        local source = type(tab) == "table" and tab.enabled ~= false and tab.source
+        if type(source) == "table" and source.kind == O.SOURCE_ID then
+            local mode = source.mode or "library"
+            local id = source.collection_id or source.smart_scope_id or source.library_id
+            -- every other kind of shelf is made from the one whole-library list
+            local key = id and (mode .. ":" .. tostring(id))
+                or ((mode == "recently_added" or mode == "recently_read") and mode or "library")
+            if not seen[key] then
+                seen[key] = true
+                local okR, err = pcall(spec.refresh, source)
+                if not okR then logger.warn("OrbitSync: shelf refresh failed:", key, err) end
+            end
+        end
+    end
 end
 
 -- The books in BookOrbit that no matched file on this device belongs to.
@@ -201,7 +244,7 @@ function OrbitSync:run(with_download)
     end
     local O = package.loaded["orbitshelf_core"]
     local bookorbit = self.ui and self.ui.bookorbit
-    if type(O) ~= "table" or type(O.clearPageCache) ~= "function" or type(O.getBookshelf) ~= "function" then
+    if type(O) ~= "table" or type(O.getBookshelf) ~= "function" then
         say("OrbitShelf isn't loaded, or this version works differently.", 5)
         return true
     end
@@ -244,10 +287,11 @@ function OrbitSync:run(with_download)
                 if FileManager.instance then FileManager.instance:onRefresh() end
             end)
         end
-        O.clearPageCache()
-        if type(O.savePageCache) == "function" then pcall(O.savePageCache) end
-        redraw()
         say("Syncing BookOrbit…", 2)
+        UIManager:forceRePaint()
+        keepLists()
+        refreshShelves(O)
+        redraw()
         give_up = function() finish("The BookOrbit sync did not finish.") end
         UIManager:scheduleIn(SYNC_TIMEOUT, give_up)
         local ok, err = pcall(bookorbit.startSweep, bookorbit, {

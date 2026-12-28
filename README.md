@@ -2,10 +2,16 @@
 
 A small KOReader plugin that adds two one-tap [BookOrbit](https://github.com/bookorbit/bookorbit) actions, for use in Bookshelf's start menu, a gesture or a profile:
 
-- **BookOrbit: sync now** refreshes the OrbitShelf shelves and runs BookOrbit's full library sync.
+- **BookOrbit: sync now** refreshes every BookOrbit shelf and runs BookOrbit's full library sync.
 - **BookOrbit: sync + download new books** first downloads the books this device doesn't have, then does the same sync.
 
 Both turn Wi-Fi on if it is off.
+
+## Shelves while offline
+
+Since 1.1.1, a sync keeps a shelf's saved list if a new one can't be fetched, and OrbitShelf's saved lists are kept for 90 days instead of 6 hours. This stops shelves going blank while Wi-Fi is off.
+
+Use **BookOrbit: sync now** instead of OrbitShelf's own **Sync** icon, which still deletes the saved lists.
 
 ## Requirements
 
