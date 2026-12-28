@@ -15,6 +15,7 @@ It changes no files of BookOrbit, OrbitShelf or Bookshelf.
 
 It also makes OrbitShelf keep its saved lists for KEEP_LISTS instead of 6 hours:
 a list dropped while Wi-Fi is off leaves its shelf blank until Wi-Fi is back.
+And it adds OrbitShelf's shelves to Bookshelf before the first draw at start-up.
 ]]
 local ConfirmBox = require("ui/widget/confirmbox")
 local Dispatcher = require("dispatcher")
@@ -67,10 +68,30 @@ local function keepLists()
     end
 end
 
+-- true once BookOrbit is one of Bookshelf's shelf sources
+local function addSource()
+    local O = package.loaded["orbitshelf_core"]
+    if type(O) ~= "table" or type(O.registerSource) ~= "function" then return false end
+    if O.spec then return true end
+    local ok, added = pcall(O.registerSource)
+    return ok and added == true
+end
+
 function OrbitSync:init()
     self:onDispatcherRegisterActions()
     keepLists()
-    UIManager:nextTick(keepLists) -- in case OrbitShelf starts after this
+    -- KOReader starts every plugin before Bookshelf draws, but OrbitShelf only adds its
+    -- shelves to Bookshelf a moment later and doesn't ask for a redraw: a BookOrbit shelf
+    -- on screen at start-up was drawn empty and stayed so. Added here first, it isn't.
+    local ready = addSource()
+    UIManager:nextTick(function()
+        keepLists()
+        if not ready and addSource() then
+            local O = package.loaded["orbitshelf_core"]
+            local shelf = O.getBookshelf and O.getBookshelf()
+            if shelf and shelf.sourceChanged then pcall(shelf.sourceChanged, shelf, O.SOURCE_ID) end
+        end
+    end)
 end
 
 -- Fetches the list behind every BookOrbit shelf, one after the other. The saved

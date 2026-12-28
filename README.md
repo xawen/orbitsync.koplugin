@@ -7,9 +7,13 @@ A small KOReader plugin that adds two one-tap [BookOrbit](https://github.com/boo
 
 Both turn Wi-Fi on if it is off.
 
-## Shelves while offline
+## Offline shelves
 
-Since 1.1.1, a sync keeps a shelf's saved list if a new one can't be fetched, and OrbitShelf's saved lists are kept for 90 days instead of 6 hours. This stops shelves going blank while Wi-Fi is off.
+Orbit Sync stops BookOrbit shelves going blank while Wi-Fi is off:
+
+- A sync keeps a shelf's saved list if a new one can't be fetched.
+- OrbitShelf's saved lists are kept for 90 days instead of 6 hours.
+- A BookOrbit shelf on screen at start-up is filled in from its saved list, without a swipe to refresh.
 
 Use **BookOrbit: sync now** instead of OrbitShelf's own **Sync** icon, which still deletes the saved lists.
 
