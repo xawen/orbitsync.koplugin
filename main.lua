@@ -1,0 +1,327 @@
+--[[
+Orbit Sync: two actions for Bookshelf's start menu, a gesture or a profile.
+
+  "BookOrbit: sync now"
+  "BookOrbit: sync + download new books"
+
+Each one turns Wi-Fi on if needed, drops OrbitShelf's saved lists so its shelves
+come fresh from the server, runs BookOrbit's "sync all books" and redraws the
+shelf. The second one first downloads the books this device doesn't have.
+
+Downloading is done by the official BookOrbit plugin's own bulk download, with
+the folder, format and "files already there" choices set in it. This file only
+asks the server which books are missing, starts that download and waits for it.
+It changes no files of BookOrbit, OrbitShelf or Bookshelf.
+]]
+local ConfirmBox = require("ui/widget/confirmbox")
+local Dispatcher = require("dispatcher")
+local InfoMessage = require("ui/widget/infomessage")
+local NetworkMgr = require("ui/network/manager")
+local Trapper = require("ui/trapper")
+local UIManager = require("ui/uimanager")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local logger = require("logger")
+
+local ASK_ABOVE = 25      -- ask before downloading more books than this
+local SYNC_TIMEOUT = 600  -- seconds before a sync that never reports back is given up on
+local ONLINE_TRIES = 20   -- seconds to wait for the network after Wi-Fi comes on
+local PAGE_SIZE = 100
+local MAX_PAGES = 200
+
+local running = false     -- shared by the library and the reader
+
+local OrbitSync = WidgetContainer:extend{
+    name = "orbitsync",
+    is_doc_only = false,
+}
+
+local function say(text, timeout)
+    UIManager:show(InfoMessage:new{ text = text, timeout = timeout or 3 })
+end
+
+local function books(n)
+    return n == 1 and "1 book" or (tostring(n) .. " books")
+end
+
+function OrbitSync:onDispatcherRegisterActions()
+    Dispatcher:registerAction("orbitsync_sync_now", {
+        category = "none", event = "OrbitSyncNow",
+        title = "BookOrbit: sync now", general = true,
+    })
+    Dispatcher:registerAction("orbitsync_sync_download", {
+        category = "none", event = "OrbitSyncDownload",
+        title = "BookOrbit: sync + download new books", general = true,
+    })
+end
+
+function OrbitSync:init()
+    self:onDispatcherRegisterActions()
+end
+
+-- The books in BookOrbit that no matched file on this device belongs to.
+-- done(list) or done(nil, reason)
+local function findMissing(bookorbit, done)
+    Trapper:wrap(function()
+        local ok, list, reason = pcall(function()
+            local Capabilities = require("bookorbit_capabilities")
+            local StateManager = require("bookorbit_state_manager")
+            local CatalogUtil = require("bookorbit_catalog_util")
+            local client = bookorbit:newClient()
+            local supported = Capabilities.supports(client, "catalogBooksQuery")
+            if supported == nil then return nil, "BookOrbit could not be reached" end
+            if not supported then return nil, "this needs BookOrbit 3.10 or newer" end
+
+            local ids = {}
+            for id in pairs(StateManager.onDeviceMaps().byBookId) do ids[#ids + 1] = id end
+            table.sort(ids, function(a, b) return (tonumber(a) or 0) < (tonumber(b) or 0) end)
+            local exclude = #ids > 0 and table.concat(ids, ",") or nil
+
+            local missing, seen = {}, {}
+            for page = 1, MAX_PAGES do
+                local body, err = client:catalogBooks{
+                    sort = "title", page = page, size = PAGE_SIZE, excludeIds = exclude,
+                }
+                if type(body) ~= "table" then
+                    return nil, "the book list could not be loaded (" .. tostring(err) .. ")"
+                end
+                for _, book in ipairs(body.items or {}) do
+                    if book.id and not seen[book.id] then
+                        seen[book.id] = true
+                        local readable = type(book.formats) ~= "table" or #book.formats == 0
+                        for _i, format in ipairs(readable and {} or book.formats) do
+                            if CatalogUtil.isSupportedFormat(format) then readable = true break end
+                        end
+                        if readable then missing[#missing + 1] = book end
+                    end
+                end
+                if body.hasNext ~= true then break end
+            end
+            return missing
+        end)
+        if not ok then
+            logger.warn("OrbitSync: looking for missing books failed:", list)
+            list, reason = nil, "the check for new books failed"
+        end
+        done(list, reason)
+    end)
+end
+
+-- Runs BookOrbit's bulk download for these books. done(result):
+-- { downloaded, failed, kept, stopped } or { error = "..." }
+local function download(bookorbit, list, done)
+    local already_open = bookorbit.catalog_browser ~= nil
+    if not already_open then bookorbit:openCatalogBrowser() end
+    local catalog = bookorbit.catalog_browser
+    if not catalog or type(catalog.bulkStart) ~= "function" or type(catalog.startBulkSource) ~= "function"
+            or type(catalog.bulkFinish) ~= "function" or type(catalog.bulkAbort) ~= "function" then
+        if catalog and not already_open and catalog.close_callback then catalog.close_callback() end
+        return done{ error = "this BookOrbit plugin version works differently" }
+    end
+    if catalog.bulk_running then
+        return done{ error = "another download is already running" }
+    end
+
+    -- Listen for the end of the run on this one catalog window only.
+    local start, finish, abort, closed =
+        catalog.startBulkSource, catalog.bulkFinish, catalog.bulkAbort, catalog.onCloseWidget
+    local ended = false
+    local function stop(result, gone)
+        if ended then return end
+        ended = true
+        catalog.startBulkSource, catalog.bulkFinish, catalog.bulkAbort, catalog.onCloseWidget = nil, nil, nil, nil
+        UIManager:nextTick(function()
+            if not already_open and not gone and bookorbit.catalog_browser == catalog and catalog.close_callback then
+                catalog.close_callback()
+            end
+            done(result)
+        end)
+    end
+    catalog.startBulkSource = function(this, source)
+        local ok, err = pcall(start, this, source)
+        if not ok then
+            logger.warn("OrbitSync: download could not start:", err)
+            stop{ error = "the download could not start" }
+        elseif not this.bulk_running then
+            stop{ error = "the download could not start" }
+        end
+    end
+    catalog.bulkAbort = function(this, ctx, message)
+        abort(this, ctx, message)
+        stop{ error = tostring(message or "the download stopped") }
+    end
+    catalog.bulkFinish = function(this, ctx)
+        -- No summary to tap away: the counts go in the message at the end.
+        local sheet = ctx.progress_sheet
+        if sheet and not sheet.closed then sheet:close() end
+        ctx.progress_sheet = { finished = function() end, update = function() end, close = function() end }
+        local ok, err = pcall(finish, this, ctx)
+        if not ok then logger.warn("OrbitSync: finishing the download failed:", err) end
+        local counts = ctx.counts or {}
+        stop{
+            downloaded = counts.downloaded or 0,
+            failed = counts.failed or 0,
+            kept = counts.skipped_existing or 0,
+            stopped = ctx.cancelled == true,
+            error = ctx.enumeration_error and "the book list could not be loaded to the end" or nil,
+        }
+    end
+    catalog.onCloseWidget = function(this)
+        local result = closed(this)
+        stop({ error = "the download window was closed" }, true)
+        return result
+    end
+
+    local ids = {}
+    for _, book in ipairs(list) do ids[#ids + 1] = book.id end
+    UIManager:nextTick(function()
+        if ended then return end
+        catalog:bulkStart{ kind = "ids", label = "New books", total = #list, ids = ids, books = list }
+    end)
+end
+
+local function downloadText(result)
+    if not result then return nil end
+    local parts = {}
+    if result.none then parts[#parts + 1] = "No new books." end
+    if result.skipped then parts[#parts + 1] = "Download skipped." end
+    if (result.downloaded or 0) > 0 then parts[#parts + 1] = books(result.downloaded) .. " downloaded." end
+    if (result.failed or 0) > 0 then parts[#parts + 1] = books(result.failed) .. " failed." end
+    if (result.kept or 0) > 0 then
+        parts[#parts + 1] = books(result.kept) .. " not downloaded: a file with that name was already there."
+    end
+    if result.stopped then parts[#parts + 1] = "Download stopped early." end
+    if result.error then parts[#parts + 1] = "New books: " .. (result.error:gsub("%.+$", "")) .. "." end
+    return #parts > 0 and table.concat(parts, " ") or nil
+end
+
+function OrbitSync:run(with_download)
+    if running then
+        say("A sync is already running.")
+        return true
+    end
+    local O = package.loaded["orbitshelf_core"]
+    local bookorbit = self.ui and self.ui.bookorbit
+    if type(O) ~= "table" or type(O.clearPageCache) ~= "function" or type(O.getBookshelf) ~= "function" then
+        say("OrbitShelf isn't loaded, or this version works differently.", 5)
+        return true
+    end
+    if type(bookorbit) ~= "table" or type(bookorbit.startSweep) ~= "function" then
+        say("The BookOrbit plugin isn't loaded.", 5)
+        return true
+    end
+    if type(bookorbit.isLoggedIn) == "function" and not bookorbit:isLoggedIn() then
+        say("Sign in to BookOrbit first.", 5)
+        return true
+    end
+
+    local release, give_up, download_result
+    local function redraw()
+        local shelf = O.getBookshelf()
+        if shelf and type(shelf.sourceChanged) == "function" then
+            local ok, err = pcall(shelf.sourceChanged, shelf, O.SOURCE_ID)
+            if not ok then logger.warn("OrbitSync: redraw failed:", err) end
+        end
+    end
+    local finished = false
+    local function finish(text)
+        if finished then return end
+        finished = true
+        running = false
+        if give_up then UIManager:unschedule(give_up) end
+        if release then pcall(release) end
+        redraw()
+        local about = downloadText(download_result)
+        say((about and (about .. "\n") or "") .. text, about and 6 or 3)
+    end
+
+    -- Shelves, then BookOrbit's own library sync.
+    local function sync()
+        if (download_result and download_result.downloaded or 0) > 0 then
+            -- the library folder has new files: Bookshelf's other shelves and the file browser
+            pcall(function() require("lib/bookshelf_book_repository").invalidateWalkCache() end)
+            pcall(function()
+                local FileManager = require("apps/filemanager/filemanager")
+                if FileManager.instance then FileManager.instance:onRefresh() end
+            end)
+        end
+        O.clearPageCache()
+        if type(O.savePageCache) == "function" then pcall(O.savePageCache) end
+        redraw()
+        say("Syncing BookOrbit…", 2)
+        give_up = function() finish("The BookOrbit sync did not finish.") end
+        UIManager:scheduleIn(SYNC_TIMEOUT, give_up)
+        local ok, err = pcall(bookorbit.startSweep, bookorbit, {
+            quiet = true,
+            on_done = function(sync_err)
+                finish(sync_err and ("Sync stopped: " .. tostring(sync_err)) or "Shelves and BookOrbit synced.")
+            end,
+        })
+        if not ok then
+            logger.warn("OrbitSync: sync could not start:", err)
+            finish("The BookOrbit sync could not start.")
+        end
+    end
+
+    local function downloadThenSync()
+        say("Checking for new books…", 2)
+        findMissing(bookorbit, function(list, reason)
+            local function after(result)
+                download_result = result
+                sync()
+            end
+            if not list then return after{ error = reason } end
+            if #list == 0 then return after{ none = true } end
+            local function go()
+                local ok, err = pcall(download, bookorbit, list, after)
+                if not ok then
+                    logger.warn("OrbitSync: download failed to start:", err)
+                    after{ error = "the download could not start" }
+                end
+            end
+            if #list <= ASK_ABOVE then return go() end
+            UIManager:show(ConfirmBox:new{
+                text = books(#list) .. " in BookOrbit are not recognized on this device. Download them all?",
+                ok_text = "Download",
+                cancel_text = "Just sync",
+                ok_callback = go,
+                cancel_callback = function() after{ skipped = true } end,
+            })
+        end)
+    end
+
+    local function begin()
+        if running then return end
+        running = true
+        local okW, Wifi = pcall(require, "bookorbit_wifi_session")
+        if okW and type(Wifi) == "table" and type(Wifi.hold) == "function" then release = Wifi.hold() end
+        if with_download then downloadThenSync() else sync() end
+    end
+
+    if NetworkMgr:isConnected() then
+        begin()
+        return true
+    end
+    -- BookOrbit's own way of asking for Wi-Fi: it hands the connection back to
+    -- KOReader ("Action when done with Wi-Fi") once nothing uses it any more.
+    local okW, Wifi = pcall(require, "bookorbit_wifi_session")
+    local function connected()
+        local tries = 0
+        local function check()
+            tries = tries + 1
+            if tries >= ONLINE_TRIES or NetworkMgr:isOnline() then return begin() end
+            UIManager:scheduleIn(1, check)
+        end
+        check()
+    end
+    if okW and type(Wifi) == "table" and type(Wifi.runWhenConnected) == "function" then
+        Wifi.runWhenConnected(connected, { manual = true })
+    else
+        NetworkMgr:runWhenConnected(connected)
+    end
+    return true
+end
+
+function OrbitSync:onOrbitSyncNow() return self:run(false) end
+function OrbitSync:onOrbitSyncDownload() return self:run(true) end
+
+return OrbitSync
