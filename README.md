@@ -7,8 +7,6 @@ A small KOReader plugin that adds two one-tap [BookOrbit](https://github.com/boo
 
 Both turn Wi-Fi on if it is off.
 
-> **Status:** tested in simulation only. Not yet confirmed on an e-reader.
-
 ## Requirements
 
 - KOReader
